@@ -198,6 +198,12 @@ static volatile UINT g_igRtW, g_igRtH;   /* last target bound during an Iggy dra
 static ID3D11DeviceContext *g_imm;
 /* {6E1F6C0C-4C5B-4E7A-9A51-BA7AB0D11338} marks the swap-chain back buffer */
 /* {6E1F6C0D-4C5B-4E7A-9A51-BA7AB0D11338} marks textures the game decodes video frames into */
+static const GUID GDRAW_GUID = { 0x3b9d2a41, 0x77c0, 0x4f19, { 0x8e, 0x2d, 0x51, 0x0c, 0x6a, 0x94, 0xd7, 0x22 } };
+static int is_gdraw_tex(ID3D11Resource *r)
+{
+    DWORD v = 0; UINT z = sizeof(v);
+    return r && SUCCEEDED(ID3D11Resource_GetPrivateData(r, &GDRAW_GUID, &z, &v)) && v == 1;
+}
 static const GUID VIDEO_GUID = { 0x6e1f6c0d, 0x4c5b, 0x4e7a, { 0x9a, 0x51, 0xba, 0x7a, 0xb0, 0xd1, 0x13, 0x38 } };
 static const GUID BB_GUID = { 0x6e1f6c0c, 0x4c5b, 0x4e7a, { 0x9a, 0x51, 0xba, 0x7a, 0xb0, 0xd1, 0x13, 0x38 } };
 static UINT g_baseW, g_baseH;     /* logical (game) swap-chain size */
@@ -242,6 +248,7 @@ typedef struct {
     int layerOn;
     UINT srcW, srcH;      /* texture in pixel-shader slot 0 */
     UINT srcFmt; int srcVideo; int srcIsRT;
+    int rtGd;   /* current target is an Iggy effect surface */
 } CtxState;
 static CtxState g_ctx[64];
 
@@ -319,7 +326,12 @@ static HRESULT STDMETHODCALLTYPE H_CreateTexture2D(ID3D11Device *This, const D3D
 
         }
     }
-    return orig(This, d, init, out);
+    HRESULT hr0 = orig(This, d, init, out);
+    if (SUCCEEDED(hr0) && g_inIggy && d && (d->BindFlags & D3D11_BIND_RENDER_TARGET) && out && *out) {
+        DWORD one = 1;
+        ID3D11Texture2D_SetPrivateData(*out, &GDRAW_GUID, sizeof(one), &one);
+    }
+    return hr0;
 }
 
 /* ---- context */
@@ -378,6 +390,7 @@ static void apply_sc(ID3D11DeviceContext *c, CtxState *s)
 static void native_scale(CtxState *s, float *sx, float *sy)
 {
     *sx = *sy = 1.f;
+    if (s->rtGd) return;                 /* Iggy effect surfaces: never stretched */
     if (!s->rtW || !s->rtH || !s->nvp) return;
     if (s->rtW <= (UINT)cfg.uiW && s->rtH <= (UINT)cfg.uiH) return;
     if (g_bbW && (s->rtW != g_bbW || s->rtH != g_bbH)) return;     /* only screen-sized targets */
@@ -397,7 +410,13 @@ static void on_targets(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, ID3D
     float sx, sy;
     scale_of_rtv(rtv, dsv, &sx, &sy, &s->rtW, &s->rtH);
     if (g_inIggy && s->rtW) { g_igRtW = s->rtW; g_igRtH = s->rtH; }
-    if (cfg.native) native_scale(s, &sx, &sy);
+    int gd = 0;
+    if (cfg.native && rtv) {
+        ID3D11Resource *gr = NULL; ID3D11RenderTargetView_GetResource(rtv, &gr);
+        if (gr) { gd = is_gdraw_tex(gr); ID3D11Resource_Release(gr); }
+    }
+    s->rtGd = gd;
+    if (cfg.native && !gd) native_scale(s, &sx, &sy);
     s->isBB = 0;
     if (cfg.native && rtv) {
         ID3D11Resource *br = NULL; DWORD bv = 0; UINT bz = sizeof(bv);
@@ -826,7 +845,9 @@ static void STDMETHODCALLTYPE H_PSSRV(ID3D11DeviceContext *This, UINT start, UIN
         ID3D11ShaderResourceView_GetResource(v[0], &r);
         if (r) {
             D3D11_RESOURCE_DIMENSION dim; ID3D11Resource_GetType(r, &dim);
-            if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+            if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D && is_gdraw_tex(r)) {
+
+            } else if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
                 D3D11_TEXTURE2D_DESC d; ID3D11Texture2D_GetDesc((ID3D11Texture2D*)r, &d);
                 s->srcW = d.Width; s->srcH = d.Height; s->srcFmt = d.Format;
                 s->srcIsRT = (d.BindFlags & D3D11_BIND_RENDER_TARGET) != 0;
@@ -1574,6 +1595,7 @@ static void __stdcall H_IggyDraw(void *pl)
 
     real_IggyDraw(pl);
     InterlockedDecrement(&g_inIggy);
+    if (g_imm) { CtxState *cs = ctx_state(g_imm); cs->srcW = cs->srcH = 0; cs->srcFmt = 0; cs->srcVideo = 0; cs->srcIsRT = 0; }
 
     if (i >= 0 && g_igRtW) g_ig[i].toScreen = (g_igRtW == g_bbW && g_igRtH == g_bbH);
 }
