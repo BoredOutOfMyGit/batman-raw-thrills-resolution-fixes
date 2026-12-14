@@ -190,6 +190,7 @@ typedef struct { UINT logW, logH; float sx, sy; } ScaleTag;
 
 static volatile int g_active;     /* a swap chain has been scaled */
 static HWND g_hwnd;               /* swap-chain output window */
+static UINT g_gameW, g_gameH;      /* size the game asked for (native mode) */
 /* native mode: engine renders at full res itself; only Iggy UI is stretched */
 static UINT g_bbW, g_bbH;           /* real back buffer size */
 static UINT g_iggyW, g_iggyH;       /* Iggy display (movie) size */
@@ -1362,6 +1363,7 @@ static HRESULT STDMETHODCALLTYPE H_FacCreateSwapChain(IDXGIFactory *This, IUnkno
         if (SUCCEEDED(hn)) {
             g_hwnd = d->OutputWindow;
             g_bbW = lw; g_bbH = lh;
+            g_gameW = lw; g_gameH = lh;
             if (out && *out) hook_swapchain(*out);
             if (cfg.borderless && d->Windowed) make_borderless(d->OutputWindow);
         }
@@ -1485,9 +1487,23 @@ static void unscale_size(LONG *w, LONG *h)
 typedef BOOL (WINAPI *PFN_GetRect)(HWND, LPRECT);
 static PFN_GetRect real_GetClientRect, real_GetWindowRect;
 
+/* Native mode at the game's stock resolution (1360x768): the window is kept
+ * borderless at monitor size, but the game sizes some surfaces from the window
+ * (the Gordon/briefing overlay became 3840x2160 while drawn in a 1360x768
+ * layout). Report the game's own size, exactly as with a stock window. */
+static int stock_res_mode(HWND hwnd)
+{
+    return cfg.native && hwnd && hwnd == g_hwnd && g_gameW && g_gameH &&
+           g_gameW <= (UINT)cfg.uiW && g_gameH <= (UINT)cfg.uiH;
+}
+
 static BOOL WINAPI H_GetClientRect(HWND hwnd, LPRECT r)
 {
     BOOL ok = real_GetClientRect(hwnd, r);
+    if (ok && r && stock_res_mode(hwnd)) {
+        r->left = r->top = 0; r->right = g_gameW; r->bottom = g_gameH;
+        return ok;
+    }
     if (ok && r && g_active && hwnd == g_hwnd) {
         LONG w = r->right - r->left, h = r->bottom - r->top;
         unscale_size(&w, &h);
@@ -1499,6 +1515,7 @@ static BOOL WINAPI H_GetClientRect(HWND hwnd, LPRECT r)
 static BOOL WINAPI H_GetWindowRect(HWND hwnd, LPRECT r)
 {
     BOOL ok = real_GetWindowRect(hwnd, r);
+    if (ok && r && stock_res_mode(hwnd)) { r->right = r->left + g_gameW; r->bottom = r->top + g_gameH; return ok; }
     if (ok && r && g_active && (hwnd == g_hwnd || hwnd == GetDesktopWindow())) {
         LONG w = r->right - r->left, h = r->bottom - r->top;
         unscale_size(&w, &h);
