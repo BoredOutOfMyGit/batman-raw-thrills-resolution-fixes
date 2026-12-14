@@ -1672,6 +1672,51 @@ static int patch_module(HMODULE mod)
     return count;
 }
 
+/* ---- GDraw render-target budget
+ * The game gives Iggy's renderer (GDraw) 25 MB for its offscreen surfaces,
+ * which it needs for text/graphics with glow, shadow or blur effects.
+ * Each surface is screen-sized: 4 MB at 1360x768, 33 MB at 3840x2160, so at
+ * 4K not even one fits and every effect-styled menu element is skipped
+ * ("PRESS GAS TO START"). Raise the budget to 320 MB. */
+static void patch_bytes(void *addr, const void *expect, const void *repl, size_t n, const char *what)
+{
+    if (memcmp(addr, expect, n) != 0) {  return; }
+    DWORD old;
+    if (VirtualProtect(addr, n, PAGE_EXECUTE_READWRITE, &old)) {
+        memcpy(addr, repl, n);
+        VirtualProtect(addr, n, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), addr, n);
+
+    }
+}
+/* GDraw's "view size" (Iggy -> gdraw SetViewSizeAndWorldScale) is the screen
+ * size. At stock that is 1360x768 and every effect pass (glow/blur of
+ * "PRESS GAS TO START") works in 1360x768 space. At 4K it becomes 3840x2147,
+ * and the effect passes no longer line up with the 1360x768 menu layer.
+ * Hand gdraw the stock 1360x768 view, exactly as at stock. */
+typedef void (__stdcall *PFN_GdView)(int, int, float, float);
+static PFN_GdView real_GdView = (PFN_GdView)0x15E4E60;
+static void __stdcall H_GdView(int w, int h, float sx, float sy)
+{
+    int nw = w, nh = h;
+    if (cfg.native && (w > cfg.uiW || h > cfg.uiH)) { nw = cfg.uiW; nh = cfg.uiH; }
+    real_GdView(nw, nh, sx, sy);
+}
+static void gdraw_budget_patch(void)
+{
+    {   /* mov dword ptr [0x1BB2584], 0x15E4E60  ->  ..., H_GdView */
+        BYTE e[10] = { 0xC7, 0x05, 0x84, 0x25, 0xBB, 0x01, 0x60, 0x4E, 0x5E, 0x01 };
+        BYTE r[10]; memcpy(r, e, 6); DWORD a = (DWORD)(UINT_PTR)H_GdView; memcpy(r + 6, &a, 4);
+        (void)r; (void)e;   /* v41 view-size hook removed: it zoomed the 2048x1024 menus */
+    }
+    const DWORD budget = 0x14000000;                    /* 320 MB */
+    BYTE e1[5] = { 0xBB, 0x00, 0x00, 0x90, 0x01 };      /* mov ebx, 0x1900000 (25 MB) */
+    BYTE r1[5] = { 0xBB }; memcpy(r1 + 1, &budget, 4);
+    patch_bytes((void*)0x143369C, e1, r1, 5, "render target budget (game setting) 25 MB -> 320 MB");
+    DWORD e2 = 0x1000000;                               /* built-in default 16 MB */
+    patch_bytes((void*)0x1A5F804, &e2, &budget, 4, "render target budget (default) 16 MB -> 320 MB");
+}
+
 static void patch_iat(void)
 {
     wchar_t name[MAX_PATH];
@@ -1683,6 +1728,7 @@ static void patch_iat(void)
     int n = patch_module(game);
     if (game != exe) n += patch_module(exe);
 
+    if (cfg.native && game == (HMODULE)0x12D0000) gdraw_budget_patch();
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
