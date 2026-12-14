@@ -1183,6 +1183,15 @@ static HRESULT STDMETHODCALLTYPE H_SCGetDesc(IDXGISwapChain *This, DXGI_SWAP_CHA
 }
 
 typedef HRESULT (STDMETHODCALLTYPE *PFN_SCResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+static void make_borderless(HWND hwnd);
+static void keep_borderless(IDXGISwapChain *sc_)
+{
+    BOOL fs = FALSE;
+    if (!cfg.borderless || !g_hwnd) return;
+    IDXGISwapChain_GetFullscreenState(sc_, &fs, NULL);
+    if (!fs) make_borderless(g_hwnd);
+}
+
 static HRESULT STDMETHODCALLTYPE H_SCResizeBuffers(IDXGISwapChain *This, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl)
 {
     if (g_active) {
@@ -1208,6 +1217,7 @@ static HRESULT STDMETHODCALLTYPE H_SCResizeTarget(IDXGISwapChain *This, const DX
         m = &nm;
     }
     HRESULT hr = ORIG(s_SCResizeTarget, PFN_SCResizeTarget, This)(This, m);
+    if (g_active || cfg.native) keep_borderless(This);
     return hr;
 }
 
@@ -1247,6 +1257,61 @@ static void hook_swapchain(IDXGISwapChain *sc_)
     slot_install(&s_SCResizeTarget,  sc_, VIDX(IDXGISwapChainVtbl, ResizeTarget), (void*)H_SCResizeTarget);
 }
 
+/* Borderless full-monitor window, enforced: the game / TeknoParrot resize the
+ * window after we set it (to 640x480 or 1360x768), so the window procedure is
+ * subclassed and every later move/resize/style change is overridden. */
+static WNDPROC g_oldProc;
+static RECT g_monRect;
+
+static LRESULT CALLBACK BorderlessProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_WINDOWPOSCHANGING && l) {
+        WINDOWPOS *wp = (WINDOWPOS*)l;
+        if (!IsIconic(h)) {
+            int cx = g_monRect.right - g_monRect.left, cy = g_monRect.bottom - g_monRect.top;
+            if (((wp->flags & SWP_NOSIZE) == 0 && (wp->cx != cx || wp->cy != cy)) ||
+                ((wp->flags & SWP_NOMOVE) == 0 && (wp->x != g_monRect.left || wp->y != g_monRect.top))) {
+            }
+            wp->x = g_monRect.left; wp->y = g_monRect.top; wp->cx = cx; wp->cy = cy;
+            wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+        }
+    } else if (m == WM_STYLECHANGING && l) {
+        STYLESTRUCT *ss = (STYLESTRUCT*)l;
+        if (w == (WPARAM)GWL_STYLE)
+            ss->styleNew = (ss->styleNew & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX |
+                            WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME)) | WS_POPUP;
+        else if (w == (WPARAM)GWL_EXSTYLE)
+            ss->styleNew &= ~(WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE);
+    } else if (m == WM_NCCALCSIZE && w) {
+        return 0;   /* whole window is client area: no frame, ever */
+    }
+    return IsWindowUnicode(h) ? CallWindowProcW(g_oldProc, h, m, w, l) : CallWindowProcA(g_oldProc, h, m, w, l);
+}
+
+static void make_borderless(HWND hwnd)
+{
+    static volatile LONG busy;
+    if (!hwnd || InterlockedExchange(&busy, 1)) return;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfoW(mon, &mi);
+    g_monRect = mi.rcMonitor;
+    if (!g_oldProc) {
+        g_oldProc = IsWindowUnicode(hwnd)
+            ? (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)BorderlessProc)
+            : (WNDPROC)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)BorderlessProc);
+
+    }
+    SetWindowLongW(hwnd, GWL_STYLE, (GetWindowLongW(hwnd, GWL_STYLE) & ~(WS_CAPTION | WS_THICKFRAME |
+        WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME)) | WS_POPUP | WS_VISIBLE);
+    SetWindowLongW(hwnd, GWL_EXSTYLE, GetWindowLongW(hwnd, GWL_EXSTYLE) &
+        ~(WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE));
+    SetWindowPos(hwnd, HWND_TOP, g_monRect.left, g_monRect.top,
+        g_monRect.right - g_monRect.left, g_monRect.bottom - g_monRect.top,
+        SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    busy = 0;
+}
+
 /* ---- factory */
 
 typedef HRESULT (STDMETHODCALLTYPE *PFN_FacCreateSwapChain)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
@@ -1276,6 +1341,7 @@ static HRESULT STDMETHODCALLTYPE H_FacCreateSwapChain(IDXGIFactory *This, IUnkno
             g_hwnd = d->OutputWindow;
             g_bbW = lw; g_bbH = lh;
             if (out && *out) hook_swapchain(*out);
+            if (cfg.borderless && d->Windowed) make_borderless(d->OutputWindow);
         }
         return hn;
     }
@@ -1295,6 +1361,7 @@ static HRESULT STDMETHODCALLTYPE H_FacCreateSwapChain(IDXGIFactory *This, IUnkno
     g_active = 1;
 
     if (out && *out) hook_swapchain(*out);
+    if (cfg.borderless && d->Windowed) make_borderless(d->OutputWindow);
     return hr;
 }
 
