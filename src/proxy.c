@@ -192,6 +192,7 @@ static volatile int g_active;     /* a swap chain has been scaled */
 static HWND g_hwnd;               /* swap-chain output window */
 /* native mode: engine renders at full res itself; only Iggy UI is stretched */
 static UINT g_bbW, g_bbH;           /* real back buffer size */
+static UINT g_iggyW, g_iggyH;       /* Iggy display (movie) size */
 static volatile LONG g_inIggy;
 static volatile UINT g_igRtW, g_igRtH;   /* last target bound during an Iggy draw */
 static ID3D11DeviceContext *g_imm;
@@ -1525,7 +1526,81 @@ static int WINAPI H_GetDeviceCaps(HDC dc, int i)
     return v;
 }
 
-/* ---- native mode: command line */
+/* ---- native mode: Iggy UI stretch + command line */
+
+
+typedef void (__stdcall *PFN_IggySetSize)(void*, int, int);
+typedef void (__stdcall *PFN_IggyDraw)(void*);
+static PFN_IggySetSize real_IggySetSize;
+static PFN_IggyDraw real_IggyDraw;
+/* Per Iggy player: the size the game asked for, the size currently set, and
+ * whether its last draw went to a screen-sized target. Players that draw straight
+ * onto the screen get the real screen size, so Iggy lays them out natively at 4K. */
+static struct { void *pl; int reqW, reqH, curW, curH, toScreen; } g_ig[64];
+
+static int ig_find(void *pl)
+{
+    int freeI = -1;
+    for (int i = 0; i < 64; i++) { if (g_ig[i].pl == pl) return i; if (!g_ig[i].pl && freeI < 0) freeI = i; }
+    if (freeI >= 0) { g_ig[freeI].pl = pl; g_ig[freeI].reqW = g_ig[freeI].reqH = g_ig[freeI].curW = g_ig[freeI].curH = 0; g_ig[freeI].toScreen = 0; }
+    return freeI;
+}
+
+static void __stdcall H_IggySetSize(void *pl, int w, int h)
+{
+    int i = ig_find(pl);
+    if (i >= 0) { g_ig[i].reqW = w; g_ig[i].reqH = h; g_ig[i].curW = w; g_ig[i].curH = h; }
+    if (w > 0 && h > 0 && ((UINT)w != g_iggyW || (UINT)h != g_iggyH)) {
+
+        if ((UINT)w * h >= g_iggyW * g_iggyH) { g_iggyW = w; g_iggyH = h; }
+    }
+    real_IggySetSize(pl, w, h);
+}
+
+static void __stdcall H_IggyDraw(void *pl)
+{
+    if (!cfg.native) { real_IggyDraw(pl); return; }
+    int i = ig_find(pl);
+    if (0 && i >= 0 && g_bbW && g_ig[i].reqW == cfg.uiW && g_ig[i].reqH == cfg.uiH) {   /* v30 idea, disabled */
+        int wantW = g_ig[i].toScreen ? (int)g_bbW : g_ig[i].reqW;
+        int wantH = g_ig[i].toScreen ? (int)g_bbH : g_ig[i].reqH;
+        if (wantW != g_ig[i].curW || wantH != g_ig[i].curH) {
+            real_IggySetSize(pl, wantW, wantH);
+            g_ig[i].curW = wantW; g_ig[i].curH = wantH;
+        }
+    }
+    g_igRtW = g_igRtH = 0;
+    InterlockedIncrement(&g_inIggy);
+
+    real_IggyDraw(pl);
+    InterlockedDecrement(&g_inIggy);
+
+    if (i >= 0 && g_igRtW) g_ig[i].toScreen = (g_igRtW == g_bbW && g_igRtH == g_bbH);
+}
+
+/* The game passes values to Iggy movies (ActionScript) through
+ * IggyPlayerCallFunctionRS(player, result, name, numargs, args). In native mode
+ * screen-size numbers (3840 / 2160 / 2147) would make the 1360x768 movies place
+ * things off-stage (e.g. "PRESS GAS TO START"): give them the 1360x768 values. */
+typedef int (__stdcall *PFN_IggyCall)(void*, void*, int, int, void*);
+static PFN_IggyCall real_IggyCall;
+static int __stdcall H_IggyCall(void *pl, void *res, int name, int nargs, void *args)
+{
+    if (0 && cfg.native && args && nargs > 0 && nargs < 64 && g_bbW && g_bbH) {
+        /* IggyDataValue entries hold numbers as doubles; scan the argument block */
+        double *d = (double*)args;
+        int n = nargs * 4;                       /* generous: up to 32 bytes per value */
+        for (int k = 0; k < n; k++) {
+            double v = d[k], nv = v;
+            if (v == (double)g_bbW || v == 3840.0) nv = cfg.uiW;
+            else if (v == (double)g_bbH || v == 2160.0 || v == 2147.0) nv = cfg.uiH;
+            if (nv != v) {
+                d[k] = nv;
+            }
+        }
+    }
+    return real_IggyCall(pl, res, name, nargs, args);
+}
 
 static char g_cmdA[8192];
 static wchar_t g_cmdW[8192];
@@ -1555,6 +1630,9 @@ static ImpHook g_imp[] = {
     { "dxgi.dll",   "CreateDXGIFactory1", (void*)H_CreateDXGIFactory1, (void**)&real_CreateDXGIFactory1 },
     { "kernel32.dll", "GetCommandLineA",  (void*)H_GetCommandLineA,    (void**)&real_GetCommandLineA },
     { "kernel32.dll", "GetCommandLineW",  (void*)H_GetCommandLineW,    (void**)&real_GetCommandLineW },
+    { "iggy_w32.dll", "_IggyPlayerSetDisplaySize@12", (void*)H_IggySetSize, (void**)&real_IggySetSize },
+    { "iggy_w32.dll", "_IggyPlayerDraw@4", (void*)H_IggyDraw,       (void**)&real_IggyDraw },
+    { "iggy_w32.dll", "_IggyPlayerCallFunctionRS@20", (void*)H_IggyCall, (void**)&real_IggyCall },
     { "dxgi.dll",   "CreateDXGIFactory",  (void*)H_CreateDXGIFactory,  (void**)&real_CreateDXGIFactory },
     { "user32.dll", "GetClientRect",      (void*)H_GetClientRect,      (void**)&real_GetClientRect },
     { "user32.dll", "GetWindowRect",      (void*)H_GetWindowRect,      (void**)&real_GetWindowRect },
