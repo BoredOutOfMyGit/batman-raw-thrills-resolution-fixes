@@ -756,6 +756,7 @@ static volatile LONG g_cbFixes;
 static int nearf(float a, float b) { float d = a - b; if (d < 0) d = -d; float m = b < 0 ? -b : b; return d <= m * 2e-4f; }
 
 static volatile int g_cb2D;
+static volatile int g_layerSeen;   /* a 1360x768 layer has been drawn on screen (past start-up) */
 static volatile int g_ovlFrame;   /* the 4K overlay was drawn earlier in this frame */   /* last per-draw CB had the 2D pixel->screen scale (2/screenW) */
 static void scan_cb(float *f, UINT n, const char *how)
 {
@@ -892,8 +893,10 @@ static void layer_state(ID3D11DeviceContext *c)
               (s->srcVideo || !s->srcIsRT || !g_ovlFrame);
     /* plain coloured rectangles in the 2D layout (no texture bound), e.g. the
      * white flash when the intro movie ends: laid out at 1360x768 like the rest,
-     * so at 4K it covered only a 1360x768 box in the top-left corner */
-    if (!pic && g_cb2D && s->srcNone) pic = 1;
+     * so at 4K it covered only a 1360x768 box in the top-left corner. Only once
+     * the game's 1360x768 screens have started: the start-up loading screen
+     * (text and blue progress bar) is drawn at the real resolution. */
+    if (!pic && g_cb2D && s->srcNone && g_layerSeen) pic = 1;
     for (int i = 0; !pic && g_cb2D && i < cfg.layerCount; i++)
         pic = s->srcW == cfg.layerW[i] && s->srcH == cfg.layerH[i];
     /* the game's 4K 2D overlay buffer (not the swap chain): every 2D element drawn
@@ -909,6 +912,7 @@ static void layer_state(ID3D11DeviceContext *c)
         const D3D11_VIEWPORT *v = &s->vp[0];
         on = v->TopLeftX == 0 && v->TopLeftY == 0 && (UINT)v->Width == s->rtW && (UINT)v->Height == s->rtH;
     }
+    if (on && s->srcW == (UINT)cfg.uiW && s->srcH == (UINT)cfg.uiH) g_layerSeen = 1;
     if (on) {
         D3D11_VIEWPORT nv = s->vp[0];
         nv.Width  = nv.Width  * nv.Width  / cfg.uiW;
