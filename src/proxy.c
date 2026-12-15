@@ -248,7 +248,7 @@ typedef struct {
     int isBB;
     int layerOn;
     UINT srcW, srcH;      /* texture in pixel-shader slot 0 */
-    UINT srcFmt; int srcVideo; int srcIsRT;
+    UINT srcFmt; int srcVideo; int srcIsRT; int srcNone;
     int rtGd;   /* current target is an Iggy effect surface */
 } CtxState;
 static CtxState g_ctx[64];
@@ -849,6 +849,7 @@ static void STDMETHODCALLTYPE H_PSSRV(ID3D11DeviceContext *This, UINT start, UIN
     if (!cfg.native || start != 0 || !n) return;
     CtxState *s = ctx_state(This);
     s->srcW = s->srcH = 0; s->srcFmt = 0; s->srcVideo = 0; s->srcIsRT = 0;
+    s->srcNone = !(v && v[0]);
     if (v && v[0]) {
         ID3D11Resource *r = NULL;
         ID3D11ShaderResourceView_GetResource(v[0], &r);
@@ -889,6 +890,10 @@ static void layer_state(ID3D11DeviceContext *c)
     int pic = g_cb2D &&   /* only pictures placed in the game's 2D layout (not full-screen NDC draws) */
               (s->srcW == (UINT)cfg.uiW && s->srcH == (UINT)cfg.uiH) &&
               (s->srcVideo || !s->srcIsRT || !g_ovlFrame);
+    /* plain coloured rectangles in the 2D layout (no texture bound), e.g. the
+     * white flash when the intro movie ends: laid out at 1360x768 like the rest,
+     * so at 4K it covered only a 1360x768 box in the top-left corner */
+    if (!pic && g_cb2D && s->srcNone) pic = 1;
     for (int i = 0; !pic && g_cb2D && i < cfg.layerCount; i++)
         pic = s->srcW == cfg.layerW[i] && s->srcH == cfg.layerH[i];
     /* the game's 4K 2D overlay buffer (not the swap chain): every 2D element drawn
@@ -1620,7 +1625,7 @@ static void __stdcall H_IggyDraw(void *pl)
 
     real_IggyDraw(pl);
     InterlockedDecrement(&g_inIggy);
-    if (g_imm) { CtxState *cs = ctx_state(g_imm); cs->srcW = cs->srcH = 0; cs->srcFmt = 0; cs->srcVideo = 0; cs->srcIsRT = 0; }
+    if (g_imm) { CtxState *cs = ctx_state(g_imm); cs->srcW = cs->srcH = 0; cs->srcFmt = 0; cs->srcVideo = 0; cs->srcIsRT = 0; cs->srcNone = 0; }
 
     if (i >= 0 && g_igRtW) g_ig[i].toScreen = (g_igRtW == g_bbW && g_igRtH == g_bbH);
 }
