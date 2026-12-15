@@ -495,7 +495,11 @@ static int view_size_rtv(ID3D11RenderTargetView *v, UINT *w, UINT *h, UINT *samp
 
 static ID3D11DepthStencilView *dsv_fit(ID3D11DeviceContext *c, ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv)
 {
-    if (1 || !cfg.native || !rtv || !dsv || c != g_imm) return dsv;   /* v37: off, it hid FREE PLAY */
+    /* Only for a screen-sized target whose depth buffer is a few pixels shorter or
+     * taller: the 3840x2160 overlay paired with the 3840x2147 depth buffer of a
+     * swap chain created at the window's start-up size (briefing progress bar).
+     * Other size pairs are left alone (substituting those hid FREE PLAY). */
+    if (!cfg.native || !rtv || !dsv || c != g_imm) return dsv;
     UINT rw, rh, rs;
     if (!view_size_rtv(rtv, &rw, &rh, &rs)) return dsv;
     ID3D11Resource *r = NULL; ID3D11DepthStencilView_GetResource(dsv, &r);
@@ -508,6 +512,7 @@ static ID3D11DepthStencilView *dsv_fit(ID3D11DeviceContext *c, ID3D11RenderTarge
     UINT mip = (vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D) ? vd.Texture2D.MipSlice : 0;
     UINT dw = dd.Width >> mip, dh = dd.Height >> mip;
     if (dw == rw && dh == rh) return dsv;              /* sizes match: D3D11 accepts it */
+    if (!g_bbW || rw != g_bbW || dw != rw || dh + 32 < rh || dh > rh + 32) return dsv;
     if (dd.SampleDesc.Count != rs) return dsv;
     if (!g_dsvCsInit) { InitializeCriticalSection(&g_dsvCs); g_dsvCsInit = 1; }
     ID3D11DepthStencilView *out = dsv;
