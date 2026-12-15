@@ -384,6 +384,14 @@ static void apply_sc(ID3D11DeviceContext *c, CtxState *s)
     ORIG(s_RSSetSC, PFN_RSSetSC, c)(c, s->nsc, s->nsc ? r : NULL);
 }
 
+/* The swap chain is sometimes a few pixels shorter than the monitor (3840x2147,
+ * the window's size at start-up) while the game's overlay is 3840x2160: treat
+ * both as screen-sized. */
+static int screen_sized(UINT w, UINT h)
+{
+    return g_bbW && w == g_bbW && h + 32 >= g_bbH && h <= g_bbH + 32;
+}
+
 /* Native mode: the engine renders at full resolution but draws its 2D layer
  * (Bink videos, Iggy menus, HUD) with a 1360x768 viewport in the top-left
  * corner. Any draw into a full-screen-sized target whose viewport is exactly
@@ -394,7 +402,7 @@ static void native_scale(CtxState *s, float *sx, float *sy)
     if (s->rtGd) return;                 /* Iggy effect surfaces: never stretched */
     if (!s->rtW || !s->rtH || !s->nvp) return;
     if (s->rtW <= (UINT)cfg.uiW && s->rtH <= (UINT)cfg.uiH) return;
-    if (g_bbW && (s->rtW != g_bbW || s->rtH != g_bbH)) return;     /* only screen-sized targets */
+    if (g_bbW && !screen_sized(s->rtW, s->rtH)) return;     /* only screen-sized targets */
     const D3D11_VIEWPORT *v = &s->vp[0];
     if (v->TopLeftX == 0 && v->TopLeftY == 0 && (int)v->Width == cfg.uiW && (int)v->Height == cfg.uiH) {
         *sx = (float)s->rtW / cfg.uiW; *sy = (float)s->rtH / cfg.uiH;
@@ -888,7 +896,7 @@ static void layer_state(ID3D11DeviceContext *c)
     int overlay = 0;   /* v29 rule disabled (had no effect) */
     /* the game's full-screen 4K overlay (progress bar, message boxes) is drawn
      * in 2D mode with a quad sized for the 1360x768 layout -> squeezed into the corner */
-    if (!pic && g_cb2D && s->srcW == g_bbW && s->srcH == g_bbH) {
+    if (!pic && g_cb2D && screen_sized(s->srcW, s->srcH)) {
         pic = 1;
         g_ovlFrame = 1;
     }
